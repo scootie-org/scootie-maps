@@ -1,0 +1,330 @@
+name: Build and Release Scootie Map Packs (.scootiemap)
+
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: '0 1 1 * *'  # Monthly on the 1st at 01:00 UTC
+  workflow_dispatch:
+    inputs:
+      regions:
+        description: "all or comma-separated region IDs (e.g. bremen,berlin_brandenburg,bayern)"
+        required: true
+        type: string
+        default: all
+      compression:
+        description: "SquashFS compression codec"
+        required: true
+        type: choice
+        default: zstd
+        options:
+          - zstd
+          - lz4
+      simplify_valhalla:
+        description: "Pre-simplify non-junction road curves (1.5 m DP) before Valhalla build"
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  select_regions:
+    runs-on: ubuntu-24.04
+    outputs:
+      regions: ${{ steps.choose.outputs.regions }}
+      count: ${{ steps.choose.outputs.count }}
+      needs_austria: ${{ steps.choose.outputs.needs_austria }}
+      needs_switzerland: ${{ steps.choose.outputs.needs_switzerland }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select regions for this run
+        id: choose
+        env:
+          REGION_SET: ${{ inputs.regions || 'all' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          with open('.github/regions.json') as f:
+              regions = json.load(f)
+          selection = os.environ['REGION_SET'].strip()
+          if selection != 'all':
+              names = [n.strip() for n in selection.split(',') if n.strip()]
+              by_name = {r['name']: r for r in regions}
+              if not names or any(n not in by_name for n in names):
+                  raise SystemExit(f'Unknown or empty region in: {selection}')
+              if len(names) != len(set(names)):
+                  raise SystemExit(f'Duplicate region in: {selection}')
+              regions = [by_name[n] for n in names]
+          print('regions=' + json.dumps(regions, separators=(',', ':')))
+          print('count=' + str(len(regions)))
+          print('needs_austria=' + str(any(r['name'] in ('graz', 'vienna') for r in regions)).lower())
+          print('needs_switzerland=' + str(any(r['name'] == 'zurich' for r in regions)).lower())
+          PY
+
+  prepare_austria:
+    needs: select_regions
+    if: needs.select_regions.outputs.needs_austria == 'true'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clip Graz and Vienna from Geofabrik Austria
+        run: |
+          set -euo pipefail
+          command -v osmium >/dev/null || { sudo apt-get update && sudo apt-get install -y osmium-tool; }
+          work="${{ runner.temp }}/scootie-austria-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -p "$work"
+          test "$(df -Pk "$work" | awk 'NR==2 {print $4}')" -ge 3145728 || { echo 'Need 3 GB free' >&2; exit 1; }
+          bash download-pbf.sh https://download.geofabrik.de/europe/austria-latest.osm.pbf "$work/austria.osm.pbf"
+          osmium extract -s smart -S types=multipolygon,boundary \
+            -b 15.15,46.90,15.70,47.25 -o "$work/graz.osm.pbf" "$work/austria.osm.pbf"
+          osmium extract -s smart -S types=multipolygon,boundary \
+            -b 16.05,48.03,16.72,48.42 -o "$work/vienna.osm.pbf" "$work/austria.osm.pbf"
+          rm -f "$work/austria.osm.pbf"
+          test -s "$work/graz.osm.pbf" && test -s "$work/vienna.osm.pbf"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: austrian-city-pbfs
+          path: ${{ runner.temp }}/scootie-austria-${{ github.run_id }}-${{ github.run_attempt }}/*.osm.pbf
+          compression-level: 0
+          if-no-files-found: error
+      - name: Clean up
+        if: always()
+        run: rm -rf "${{ runner.temp }}/scootie-austria-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  prepare_switzerland:
+    needs: select_regions
+    if: needs.select_regions.outputs.needs_switzerland == 'true'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clip canton Zürich from Geofabrik Switzerland
+        run: |
+          set -euo pipefail
+          command -v osmium >/dev/null || { sudo apt-get update && sudo apt-get install -y osmium-tool; }
+          work="${{ runner.temp }}/scootie-switzerland-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -p "$work"
+          test "$(df -Pk "$work" | awk 'NR==2 {print $4}')" -ge 3145728 || { echo 'Need 3 GB free' >&2; exit 1; }
+          bash download-pbf.sh https://download.geofabrik.de/europe/switzerland-latest.osm.pbf "$work/switzerland.osm.pbf"
+          osmium extract -s smart -S types=multipolygon,boundary \
+            -b 8.08,46.97,9.27,47.88 -o "$work/zurich.osm.pbf" "$work/switzerland.osm.pbf"
+          rm -f "$work/switzerland.osm.pbf"
+          test -s "$work/zurich.osm.pbf"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swiss-canton-pbf
+          path: ${{ runner.temp }}/scootie-switzerland-${{ github.run_id }}-${{ github.run_attempt }}/zurich.osm.pbf
+          compression-level: 0
+          if-no-files-found: error
+      - name: Clean up
+        if: always()
+        run: rm -rf "${{ runner.temp }}/scootie-switzerland-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  prepare_tilemaker:
+    runs-on: self-hosted
+    outputs:
+      image_id: ${{ steps.build.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned deterministic Tilemaker image
+        id: build
+        run: |
+          set -euo pipefail
+          docker build -t tilemaker-deterministic tools/tilemaker
+          echo "image_id=$(docker image inspect --format '{{.Id}}' tilemaker-deterministic)" >> "$GITHUB_OUTPUT"
+      - name: Save Tilemaker image
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y zstd; }
+          work="${{ runner.temp }}/tilemaker-image-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -p "$work"
+          docker save tilemaker-deterministic | zstd -3 -T0 -q -o "$work/tilemaker-deterministic.tar.zst"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tilemaker-image
+          path: ${{ runner.temp }}/tilemaker-image-${{ github.run_id }}-${{ github.run_attempt }}/tilemaker-deterministic.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+      - name: Clean up
+        if: always()
+        run: rm -rf "${{ runner.temp }}/tilemaker-image-${{ github.run_id }}-${{ github.run_attempt }}"
+
+  open_release:
+    needs: select_regions
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+      tag: ${{ steps.draft.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Open draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="maps-$(date -u +%Y%m%dT%H%M%SZ)"
+          month="$(date '+%B %Y')"
+          release=$(python3 tools/release-assets.py create \
+            --tag "$tag" \
+            --name "Scootie Map Packs - $month" \
+            --body "Unified .scootiemap bundles generated from ${{ github.sha }}." \
+            --sha "${{ github.sha }}")
+          echo "$release"
+          echo "id=$(echo "$release" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build_region:
+    needs: [select_regions, open_release, prepare_tilemaker, prepare_austria, prepare_switzerland]
+    if: >-
+      always() && needs.select_regions.result == 'success' &&
+      (needs.open_release.result == 'success' || needs.open_release.result == 'skipped') &&
+      needs.prepare_tilemaker.result == 'success' &&
+      (needs.prepare_austria.result == 'success' || (needs.prepare_austria.result == 'skipped' && needs.select_regions.outputs.needs_austria == 'false')) &&
+      (needs.prepare_switzerland.result == 'success' || (needs.prepare_switzerland.result == 'skipped' && needs.select_regions.outputs.needs_switzerland == 'false'))
+    runs-on: self-hosted
+    strategy:
+      fail-fast: false
+      matrix:
+        region: ${{ fromJSON(needs.select_regions.outputs.regions) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure host dependencies (squashfs-tools, curl)
+        run: |
+          command -v mksquashfs >/dev/null || { sudo apt-get update && sudo apt-get install -y squashfs-tools; }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python builder dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download clipped Austria PBF
+        if: matrix.region.name == 'graz' || matrix.region.name == 'vienna'
+        uses: actions/download-artifact@v4
+        with:
+          name: austrian-city-pbfs
+          path: ${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}
+
+      - name: Download clipped Switzerland PBF
+        if: matrix.region.name == 'zurich'
+        uses: actions/download-artifact@v4
+        with:
+          name: swiss-canton-pbf
+          path: ${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}
+
+      - name: Download regional PBF
+        if: matrix.region.name != 'graz' && matrix.region.name != 'vienna' && matrix.region.name != 'zurich'
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}"
+          bash download-pbf.sh "${{ matrix.region.url }}" \
+            "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}/${{ matrix.region.name }}.osm.pbf"
+
+      - name: Check cached Tilemaker image
+        id: tm-cache
+        env:
+          EXPECTED_IMAGE_ID: ${{ needs.prepare_tilemaker.outputs.image_id }}
+        run: |
+          actual=$(docker image inspect --format '{{.Id}}' tilemaker-deterministic 2>/dev/null || true)
+          if [[ -n "$actual" && "$actual" == "$EXPECTED_IMAGE_ID" ]]; then
+            echo 'hit=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'hit=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Tilemaker image
+        if: steps.tm-cache.outputs.hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: tilemaker-image
+          path: ${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}
+
+      - name: Load Tilemaker image
+        if: steps.tm-cache.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          zstd -d -q -f "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}/tilemaker-deterministic.tar.zst" \
+            -o "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}/tilemaker-deterministic.tar"
+          docker load -i "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}/tilemaker-deterministic.tar"
+          rm -rf "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}"
+
+      - name: Build and verify ${{ matrix.region.name }}.scootiemap
+        env:
+          COMP: ${{ inputs.compression || 'zstd' }}
+          SIMPLIFY: ${{ inputs.simplify_valhalla }}
+          RELEASE_TAG: ${{ needs.open_release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          out_dir="${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}"
+          mkdir -p "$out_dir"
+          extra=()
+          if [[ "$SIMPLIFY" == "false" ]]; then
+            extra+=(--no-simplify-valhalla)
+          fi
+          ver="${RELEASE_TAG:-maps-$(date -u +%Y%m%dT%H%M%SZ)}"
+          ./build-map-pack.sh \
+            --region "${{ matrix.region.name }}" \
+            --pbf "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}/${{ matrix.region.name }}.osm.pbf" \
+            --timezone "${{ matrix.region.timezone }}" \
+            --version "$ver" \
+            --comp "$COMP" \
+            --output "$out_dir/${{ matrix.region.name }}.scootiemap" \
+            "${extra[@]}"
+          (cd "$out_dir" && sha256sum "${{ matrix.region.name }}.scootiemap" > "${{ matrix.region.name }}.scootiemap.sha256")
+          ls -lh "$out_dir"
+
+      - name: Upload ${{ matrix.region.name }}.scootiemap to draft release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          out_dir="${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}"
+          python3 tools/release-assets.py upload \
+            --release-id "${{ needs.open_release.outputs.id }}" \
+            "$out_dir/${{ matrix.region.name }}.scootiemap" \
+            "$out_dir/${{ matrix.region.name }}.scootiemap.sha256"
+
+      - name: Keep ${{ matrix.region.name }}.scootiemap as workflow artifact (non-main)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scootiemap-${{ matrix.region.name }}
+          path: |
+            ${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}/${{ matrix.region.name }}.scootiemap
+            ${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}/${{ matrix.region.name }}.scootiemap.sha256
+          compression-level: 0
+
+      - name: Clean up runner disk space
+        if: always()
+        run: |
+          rm -rf \
+            "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}" \
+            "${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}" \
+            "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}"
+
+  publish_release:
+    needs: [select_regions, open_release, build_region]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      needs.open_release.result == 'success' && needs.build_region.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify completeness, upload regions-manifest.json, and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          REGIONS: ${{ needs.select_regions.outputs.regions }}
+        run: |
+          set -euo pipefail
+          names=$(python3 -c 'import json,os; print(",".join(r["name"] for r in json.loads(os.environ["REGIONS"])))')
+          python3 tools/release-assets.py publish \
+            --release-id "${{ needs.open_release.outputs.id }}" \
+            --regions "$names"

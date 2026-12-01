@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools shellcheck
+
+      - name: Validate regions.json and tilemaker config
+        run: |
+          python3 - <<'PY'
+          import json
+          regions = json.load(open('.github/regions.json'))
+          names = [r['name'] for r in regions]
+          assert len(names) == len(set(names)), 'duplicate region names'
+          for r in regions:
+              assert r.get('timezone'), f"missing timezone for {r['name']}"
+              if r['name'] not in ('graz', 'vienna', 'zurich'):
+                  assert r.get('url', '').startswith('https://'), f"missing url for {r['name']}"
+          cfg = json.load(open('tilemaker/config.json'))
+          assert cfg['settings']['maxzoom'] == 13
+          print(f'Validated {len(regions)} regions and tilemaker/config.json')
+          PY
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run ShellCheck
+        run: shellcheck build-map-pack.sh download-pbf.sh

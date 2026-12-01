@@ -1,0 +1,53 @@
+{
+  "layers": {
+    "streets": {
+      "minzoom": 6,
+      "maxzoom": 13,
+      "simplify_below": 14,
+      "simplify_level": 4.3e-05,
+      "simplify_ratio": 2.0,
+      "combine_lines_below": 14
+    },
+    "water_polygons": {
+      "minzoom": 6,
+      "maxzoom": 13,
+      "simplify_below": 14,
+      "simplify_level": 8.58e-05,
+      "simplify_ratio": 2.0
+    },
+    "water_lines": {
+      "minzoom": 8,
+      "maxzoom": 13,
+      "simplify_below": 14,
+      "simplify_level": 0.0001,
+      "simplify_ratio": 2.0,
+      "combine_lines_below": 14
+    }
+  },
+  "settings": {
+    "minzoom": 0,
+    "maxzoom": 13,
+    "basezoom": 13,
+    "include_ids": false,
+    "compress": "none",
+    "name": "Scootie Lean Moped Tiles",
+    "version": "3.0",
+    "description": "Lean z0-13 vector tiles for Scootie moped dashboards (roads + speed limits + rivers/lakes)",
+    "bbox": [
+      -10.0,
+      35.0,
+      25.0,
+      60.0
+    ],
+    "filemetadata": {
+      "tilejson": "2.0.0",
+      "scheme": "xyz",
+      "type": "baselayer",
+      "format": "pbf"
+    },
+    "metadata": {
+      "author": "OpenStreetMap contributors",
+      "license": "Open Database License 1.0"
+    }
+  }
+}
