@@ -453,14 +453,47 @@ def build_from_pbf(pbf_path: Path, out_path: Path):
 
     t0 = time.monotonic()
 
-    class PlaceCollector(osmium.SimpleHandler):
+    class PbfCollector(osmium.SimpleHandler):
         def __init__(self):
             super().__init__()
             self.wkbfab = osmium.geom.WKBFactory()
             self.places = []
+            self.points = []  # (lon, lat, street, housenumber, postcode)
+
+        def _capture_address(self, tags, lon, lat):
+            street = tags.get("addr:street") or ""
+            hn = tags.get("addr:housenumber") or ""
+            if not street:
+                return
+            pc = tags.get("addr:postcode") or ""
+            self.points.append((lon, lat, street, hn, pc))
+
+        def node(self, n):
+            if "addr:street" in n.tags and n.location.valid():
+                self._capture_address(n.tags, n.location.lon, n.location.lat)
 
         def area(self, a):
             tags = a.tags
+            if "addr:street" in tags:
+                # Compute fast bbox-center from outer rings without full WKB build.
+                # `ring` yields NodeRef items whose coordinates live on `nd.location`.
+                min_lon = min_lat = 1e9
+                max_lon = max_lat = -1e9
+                found = False
+                for ring in a.outer_rings():
+                    for nd in ring:
+                        loc = nd.location
+                        if loc.valid():
+                            found = True
+                            if loc.lon < min_lon: min_lon = loc.lon
+                            if loc.lon > max_lon: max_lon = loc.lon
+                            if loc.lat < min_lat: min_lat = loc.lat
+                            if loc.lat > max_lat: max_lat = loc.lat
+                if found:
+                    self._capture_address(
+                        tags, (min_lon + max_lon) * 0.5, (min_lat + max_lat) * 0.5
+                    )
+
             if tags.get("boundary") != "administrative":
                 return
             level = tags.get("admin_level")
@@ -500,53 +533,16 @@ def build_from_pbf(pbf_path: Path, out_path: Path):
                 "_geom": simple,
             })
 
-    class AddressCollector(osmium.SimpleHandler):
-        def __init__(self):
-            super().__init__()
-            self.points = []  # (lon, lat, street, housenumber, postcode)
-
-        def _capture(self, tags, lon, lat):
-            street = tags.get("addr:street") or ""
-            hn = tags.get("addr:housenumber") or ""
-            if not street:
-                return
-            pc = tags.get("addr:postcode") or ""
-            self.points.append((lon, lat, street, hn, pc))
-
-        def node(self, n):
-            if "addr:street" in n.tags and n.location.valid():
-                self._capture(n.tags, n.location.lon, n.location.lat)
-
-        def area(self, a):
-            if "addr:street" not in a.tags:
-                return
-            # Compute fast bbox-center from outer rings without full WKB build
-            min_lon = min_lat = 1e9
-            max_lon = max_lat = -1e9
-            found = False
-            for ring in a.outer_rings():
-                for loc in ring:
-                    if loc.valid():
-                        found = True
-                        if loc.lon < min_lon: min_lon = loc.lon
-                        if loc.lon > max_lon: max_lon = loc.lon
-                        if loc.lat < min_lat: min_lat = loc.lat
-                        if loc.lat > max_lat: max_lat = loc.lat
-            if found:
-                self._capture(a.tags, (min_lon + max_lon) * 0.5, (min_lat + max_lat) * 0.5)
-
-    print(f"Extracting admin boundaries from {pbf_path}...", flush=True)
-    pc = PlaceCollector()
-    pc.apply_file(str(pbf_path), locations=True, idx="flex_mem")
-    places = pc.places
-    print(f"  collected {len(places)} place polygons in {time.monotonic()-t0:.1f}s", flush=True)
-
-    t1 = time.monotonic()
-    print(f"Extracting addresses from {pbf_path}...", flush=True)
-    ac = AddressCollector()
-    ac.apply_file(str(pbf_path), locations=True, idx="flex_mem")
-    pts = ac.points
-    print(f"  collected {len(pts):,} address records in {time.monotonic()-t1:.1f}s", flush=True)
+    print(f"Extracting admin boundaries and addresses from {pbf_path}...", flush=True)
+    collector = PbfCollector()
+    collector.apply_file(str(pbf_path), locations=True, idx="flex_mem")
+    places = collector.places
+    pts = collector.points
+    print(
+        f"  collected {len(places):,} place polygons and {len(pts):,} address records "
+        f"in {time.monotonic()-t0:.1f}s",
+        flush=True,
+    )
 
     if not places:
         raise RuntimeError(f"No administrative place boundaries found in {pbf_path}")

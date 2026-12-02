@@ -96,6 +96,7 @@ PY
 
 echo "[1/5] Running Tilemaker (z0-13)..."
 docker run --rm \
+    --user "$(id -u):$(id -g)" \
     -v "$SCRIPT_DIR:/repo:ro" \
     -v "$WORK:/work" \
     -v "$(dirname "$PBF_ABS"):/pbf:ro" \
@@ -107,10 +108,6 @@ docker run --rm \
         --input "/pbf/$(basename "$PBF_ABS")" \
         --output "/work/stage/map.mbtiles"
 
-# Tilemaker container runs as root; restore ownership before compaction.
-if [[ ! -w "$STAGE/map.mbtiles" ]]; then
-    sudo chown "$(id -u):$(id -g)" "$STAGE/map.mbtiles"
-fi
 python3 "$SCRIPT_DIR/compact_mbtiles.py" "$STAGE/map.mbtiles"
 
 # ---------------------------------------------------------------------------
@@ -151,6 +148,7 @@ cat "$WORK/vh-work/upstream-graph.lua" "$SCRIPT_DIR/valhalla/graph-scootie.lua" 
     > "$WORK/vh-work/graph-scootie.lua"
 
 docker run --rm \
+    --user "$(id -u):$(id -g)" \
     -v "$WORK/vh-work:/vh" \
     -v "$STAGE/valhalla:/tiles" \
     -v "$SCRIPT_DIR/admin-overlays:/admins:ro" \
@@ -188,10 +186,6 @@ PY
         valhalla_build_tiles -c /vh/valhalla.json /pbf/${VH_PBF_NAME}
         valhalla_assign_speeds -c /vh/valhalla.json
     "
-
-if [[ ! -w "$STAGE/valhalla" ]]; then
-    sudo chown -R "$(id -u):$(id -g)" "$STAGE/valhalla"
-fi
 
 # ---------------------------------------------------------------------------
 # 5. Manifest & SquashFS packaging (`<region>.scootiemap`)

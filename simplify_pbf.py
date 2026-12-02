@@ -107,10 +107,6 @@ def simplify_pbf(input_pbf: Path, output_pbf: Path, tolerance_m: float = 1.5) ->
 
         def way(self, w):
             if "highway" not in w.tags:
-                # Non-highway ways (e.g., boundaries/buildings) don't get simplified,
-                # and any shared node with a highway stays pinned.
-                for nd in w.nodes:
-                    self.pinned.add(nd.ref)
                 return
             refs = [nd.ref for nd in w.nodes]
             if not refs:
