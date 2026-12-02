@@ -44,7 +44,8 @@ def compact_mbtiles(path: Path) -> tuple[int, int, int]:
         batch = []
         for row in src.execute(
             "SELECT zoom_level, tile_column, tile_row, tile_data "
-            "FROM tiles ORDER BY zoom_level, tile_column, tile_row"
+            "FROM tiles WHERE tile_data IS NOT NULL AND LENGTH(tile_data) > 0 "
+            "ORDER BY zoom_level, tile_column, tile_row"
         ):
             batch.append(row)
             if len(batch) >= 2000:

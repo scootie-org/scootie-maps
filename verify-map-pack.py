@@ -42,16 +42,24 @@ def verify_mbtiles(path: Path) -> dict:
             raise RuntimeError("map.mbtiles contains zero tiles")
         if max_z > 13:
             raise RuntimeError(f"map.mbtiles max zoom is {max_z}, expected <= 13")
-        # Spot-check first 20 tiles for non-empty valid PBF (raw or gzipped)
-        for (blob,) in con.execute("SELECT tile_data FROM tiles LIMIT 20"):
-            if not blob:
-                raise RuntimeError("empty tile_data blob in map.mbtiles")
+        null_cnt = con.execute("SELECT COUNT(*) FROM tiles WHERE tile_data IS NULL").fetchone()[0]
+        if null_cnt > 0:
+            raise RuntimeError(f"map.mbtiles has {null_cnt} NULL tile_data rows")
+        # Spot-check up to 20 non-empty tiles at maxzoom for valid PBF (raw or gzipped)
+        sampled = 0
+        for (blob,) in con.execute(
+            "SELECT tile_data FROM tiles WHERE zoom_level = ? AND LENGTH(tile_data) > 0 LIMIT 20",
+            (max_z,),
+        ):
             if blob[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(blob)
             else:
                 raw = blob
             if not raw:
                 raise RuntimeError("empty decompressed MVT payload")
+            sampled += 1
+        if sampled == 0:
+            raise RuntimeError(f"map.mbtiles has zero non-empty tiles at z{max_z}")
         return {"tiles": count, "minzoom": min_z, "maxzoom": max_z, "page_size": ps}
     finally:
         con.close()

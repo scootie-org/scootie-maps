@@ -34,7 +34,9 @@ class TestCompactAndVerifyBundle(unittest.TestCase):
             con.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
             con.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB)")
             con.execute("INSERT INTO metadata VALUES ('name', 'test'), ('bounds', '13.3,52.4,13.5,52.6')")
-            # Minimal valid raw MVT layer message
+            # Minimal valid raw MVT layer message plus empty 0-byte z0-z5 tiles
+            for z in range(6):
+                con.execute("INSERT INTO tiles VALUES (?, 0, 0, ?)", (z, b""))
             sample_mvt = b"\x1a\x0b\x78\x02\x0a\x07streets"
             for x in range(10):
                 con.execute("INSERT INTO tiles VALUES (13, ?, 2680, ?)", (4400 + x, sample_mvt))

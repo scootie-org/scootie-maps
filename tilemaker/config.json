@@ -25,7 +25,7 @@
     }
   },
   "settings": {
-    "minzoom": 0,
+    "minzoom": 6,
     "maxzoom": 13,
     "basezoom": 13,
     "include_ids": false,
