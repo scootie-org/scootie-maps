@@ -24,7 +24,9 @@ Binary format (SMGC v1, little-endian):
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+import os
 import re
 import struct
 import sys
@@ -443,101 +445,109 @@ def decode_street_houses(data: bytes, street_idx: int) -> list:
     return out
 
 
-def build_from_pbf(pbf_path: Path, out_path: Path):
+def build_from_pbf(pbf_path: Path, out_path: Path, threads: int = 0):
     """Extract admin boundaries and address points directly from an OSM PBF."""
     import osmium
+    import shapely
     import shapely.wkb
     from shapely import points as shapely_points
     from shapely.geometry import MultiPolygon, Polygon
     from shapely.strtree import STRtree
 
     t0 = time.monotonic()
+    if threads <= 0:
+        threads = min(8, os.cpu_count() or 1)
 
-    class PbfCollector(osmium.SimpleHandler):
-        def __init__(self):
-            super().__init__()
-            self.wkbfab = osmium.geom.WKBFactory()
-            self.places = []
-            self.points = []  # (lon, lat, street, housenumber, postcode)
+    wkbfab = osmium.geom.WKBFactory()
+    places = []
+    pts = []  # (lon, lat, street, housenumber, postcode)
 
-        def _capture_address(self, tags, lon, lat):
-            street = tags.get("addr:street") or ""
-            hn = tags.get("addr:housenumber") or ""
-            if not street:
-                return
-            pc = tags.get("addr:postcode") or ""
-            self.points.append((lon, lat, street, hn, pc))
-
-        def node(self, n):
-            if "addr:street" in n.tags and n.location.valid():
-                self._capture_address(n.tags, n.location.lon, n.location.lat)
-
-        def area(self, a):
-            tags = a.tags
-            if "addr:street" in tags:
-                # Compute fast bbox-center from outer rings without full WKB build.
-                # `ring` yields NodeRef items whose coordinates live on `nd.location`.
-                min_lon = min_lat = 1e9
-                max_lon = max_lat = -1e9
-                found = False
-                for ring in a.outer_rings():
-                    for nd in ring:
-                        loc = nd.location
-                        if loc.valid():
-                            found = True
-                            if loc.lon < min_lon: min_lon = loc.lon
-                            if loc.lon > max_lon: max_lon = loc.lon
-                            if loc.lat < min_lat: min_lat = loc.lat
-                            if loc.lat > max_lat: max_lat = loc.lat
-                if found:
-                    self._capture_address(
-                        tags, (min_lon + max_lon) * 0.5, (min_lat + max_lat) * 0.5
-                    )
-
-            if tags.get("boundary") != "administrative":
-                return
-            level = tags.get("admin_level")
-            if level not in ADMIN_LEVELS:
-                return
-            city_admin = (tags.get("de:place") == "city" or
-                          tags.get("name:prefix:at") == "Statutarstadt")
-            if level in ("4", "6") and not city_admin:
-                return
-            name = tags.get("name", "")
-            if not name or STREET_NAME_SUFFIX_RE.search(name) or re.match(r"^[\d.]+$", name):
-                return
-            try:
-                geom = shapely.wkb.loads(bytes.fromhex(self.wkbfab.create_multipolygon(a)))
-            except Exception:
-                return
-            if not geom.is_valid:
-                geom = geom.buffer(0)
-            if geom.is_empty:
-                return
-            simple = geom.simplify(SIMPLIFY_TOLERANCE_DEG, preserve_topology=True)
-            if simple.is_empty or not simple.is_valid:
-                simple = geom
-            if isinstance(simple, Polygon):
-                simple = MultiPolygon([simple])
-            pop_str = tags.get("population", "") or ""
-            pop = int(pop_str) if pop_str.isdigit() else 0
-            centroid = simple.representative_point()
-            tag_dict = {k: v for k, v in tags}
-            self.places.append({
-                "admin_level": int(level),
-                "name": name,
-                "population": pop,
-                "centroid_lat": centroid.y,
-                "centroid_lon": centroid.x,
-                "aliases": gen_aliases(tag_dict, name),
-                "_geom": simple,
-            })
+    def _capture_address(tags, lon, lat):
+        street = tags.get("addr:street") or ""
+        if not street:
+            return
+        hn = tags.get("addr:housenumber") or ""
+        pc = tags.get("addr:postcode") or ""
+        pts.append((lon, lat, street, hn, pc))
 
     print(f"Extracting admin boundaries and addresses from {pbf_path}...", flush=True)
-    collector = PbfCollector()
-    collector.apply_file(str(pbf_path), locations=True, idx="flex_mem")
-    places = collector.places
-    pts = collector.points
+    fp = (
+        osmium.FileProcessor(str(pbf_path))
+        .with_locations("flex_mem")
+        .with_areas()
+        .with_filter(osmium.filter.EntityFilter(osmium.osm.NODE | osmium.osm.AREA))
+        .with_filter(osmium.filter.KeyFilter("addr:street", "boundary"))
+    )
+
+    for obj in fp:
+        if obj.is_node():
+            if "addr:street" in obj.tags and obj.location.valid():
+                _capture_address(obj.tags, obj.location.lon, obj.location.lat)
+            continue
+
+        if not obj.is_area():
+            continue
+
+        tags = obj.tags
+        if "addr:street" in tags:
+            # Compute fast bbox-center from outer rings without full WKB build.
+            # `ring` yields NodeRef items whose coordinates live on `nd.location`.
+            min_lon = min_lat = 1e9
+            max_lon = max_lat = -1e9
+            found = False
+            for ring in obj.outer_rings():
+                for nd in ring:
+                    loc = nd.location
+                    if loc.valid():
+                        found = True
+                        if loc.lon < min_lon: min_lon = loc.lon
+                        if loc.lon > max_lon: max_lon = loc.lon
+                        if loc.lat < min_lat: min_lat = loc.lat
+                        if loc.lat > max_lat: max_lat = loc.lat
+            if found:
+                _capture_address(
+                    tags, (min_lon + max_lon) * 0.5, (min_lat + max_lat) * 0.5
+                )
+
+        if tags.get("boundary") != "administrative":
+            continue
+        level = tags.get("admin_level")
+        if level not in ADMIN_LEVELS:
+            continue
+        city_admin = (tags.get("de:place") == "city" or
+                      tags.get("name:prefix:at") == "Statutarstadt")
+        if level in ("4", "6") and not city_admin:
+            continue
+        name = tags.get("name", "")
+        if not name or STREET_NAME_SUFFIX_RE.search(name) or re.match(r"^[\d.]+$", name):
+            continue
+        try:
+            geom = shapely.wkb.loads(bytes.fromhex(wkbfab.create_multipolygon(obj)))
+        except Exception:
+            continue
+        if not geom.is_valid:
+            geom = geom.buffer(0)
+        if geom.is_empty:
+            continue
+        simple = geom.simplify(SIMPLIFY_TOLERANCE_DEG, preserve_topology=True)
+        if simple.is_empty or not simple.is_valid:
+            simple = geom
+        if isinstance(simple, Polygon):
+            simple = MultiPolygon([simple])
+        pop_str = tags.get("population", "") or ""
+        pop = int(pop_str) if pop_str.isdigit() else 0
+        centroid = simple.representative_point()
+        tag_dict = {k: v for k, v in tags}
+        places.append({
+            "admin_level": int(level),
+            "name": name,
+            "population": pop,
+            "centroid_lat": centroid.y,
+            "centroid_lon": centroid.x,
+            "aliases": gen_aliases(tag_dict, name),
+            "_geom": simple,
+        })
+
     print(
         f"  collected {len(places):,} place polygons and {len(pts):,} address records "
         f"in {time.monotonic()-t0:.1f}s",
@@ -549,7 +559,11 @@ def build_from_pbf(pbf_path: Path, out_path: Path):
 
     t2 = time.monotonic()
     geoms = [p["_geom"] for p in places]
+    # Eagerly prepare all polygons and warm up the STRtree on the main thread
+    # so concurrent GEOS queries in the thread pool are strictly read-only.
+    shapely.prepare(geoms)
     tree = STRtree(geoms)
+    tree.query(shapely_points([(0.0, 0.0)]), predicate="within")
 
     # Batch PIP assignment in chunks to keep RAM bounded
     # place_idx -> (street_norm, pc) -> {"display": str, "lat_sum": f, "lon_sum": f, "cnt": i, "houses": []}
@@ -557,13 +571,19 @@ def build_from_pbf(pbf_path: Path, out_path: Path):
         "display": "", "lat_sum": 0.0, "lon_sum": 0.0, "cnt": 0, "houses": []
     }) for _ in range(len(places))]
 
-    chunk = 100_000
-    for start in range(0, len(pts), chunk):
+    chunk = 50_000
+    starts = list(range(0, len(pts), chunk))
+
+    def _query_batch(start: int):
         batch = pts[start : start + chunk]
         coords = [(b[0], b[1]) for b in batch]
         sh_pts = shapely_points(coords)
         pt_idxs, poly_idxs = tree.query(sh_pts, predicate="within")
-        for pi_local, poly_i in zip(pt_idxs.tolist(), poly_idxs.tolist()):
+        return start, pt_idxs.tolist(), poly_idxs.tolist()
+
+    def _accumulate(start: int, pt_idxs, poly_idxs):
+        batch = pts[start : start + chunk]
+        for pi_local, poly_i in zip(pt_idxs, poly_idxs):
             lon, lat, street, hn, pc_val = batch[pi_local]
             snorm = normalize(street)
             if not snorm:
@@ -577,7 +597,26 @@ def build_from_pbf(pbf_path: Path, out_path: Path):
             if hn:
                 bucket["houses"].append((hn, lat, lon))
 
-    print(f"  assigned PIP in {time.monotonic()-t2:.1f}s", flush=True)
+    workers = min(threads, max(1, len(starts)))
+    if workers > 1:
+        # Keep at most `workers * 2` futures in flight to bound RAM while preserving chunk order.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            inflight = collections.deque()
+            it = iter(starts)
+            for _ in range(min(workers * 2, len(starts))):
+                inflight.append(pool.submit(_query_batch, next(it)))
+            while inflight:
+                start, pt_idxs, poly_idxs = inflight.popleft().result()
+                try:
+                    inflight.append(pool.submit(_query_batch, next(it)))
+                except StopIteration:
+                    pass
+                _accumulate(start, pt_idxs, poly_idxs)
+    else:
+        for start in starts:
+            _accumulate(*_query_batch(start))
+
+    print(f"  assigned PIP ({workers} threads) in {time.monotonic()-t2:.1f}s", flush=True)
 
     places_payload = []
     for i, p in enumerate(places):
@@ -621,8 +660,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pbf", type=Path, help="Input regional .osm.pbf")
     parser.add_argument("output", type=Path, help="Output geocoder.bin")
+    parser.add_argument(
+        "--threads", type=int, default=0,
+        help="Worker threads for spatial PIP assignment (default: min(8, nproc))",
+    )
     args = parser.parse_args(argv)
-    build_from_pbf(args.pbf, args.output)
+    build_from_pbf(args.pbf, args.output, threads=args.threads)
     return 0
 
 
