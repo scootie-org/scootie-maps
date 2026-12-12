@@ -55,6 +55,18 @@ assert STREET_SIZE == 36
 SIMPLIFY_TOLERANCE_DEG = 0.0005  # ~50 m for PIP boundary polygons
 ADMIN_LEVELS = {"4", "6", "8", "9"}
 DIRECTION_STOP = {"West", "Ost", "Nord", "Süd"}
+GENERIC_DISTRICT_WORDS = {
+    "bezirk",
+    "stadtbezirk",
+    "ortsbezirk",
+    "stadtteil",
+    "ortsteil",
+    "arrondissement",
+    "quartier",
+    "secteur",
+    "kreis",
+}
+LEADING_DISTRICT_NUM_RE = re.compile(r"^\d+(?:(?:\.|\s*[-–:/])\s*|\s+)")
 STREET_NAME_SUFFIX_RE = re.compile(
     r"(straße|strasse|weg|allee|gasse|platz|ring)$", re.IGNORECASE
 )
@@ -117,18 +129,40 @@ def normalize(name: str) -> str:
     return r
 
 
+def _clean_place_alias(raw: str) -> str:
+    """Strip numbered district prefixes (e.g. `01 Altstadt-Lehel` -> `Altstadt-Lehel`)
+    and drop non-alphabetic / purely generic numbered district names."""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0].isdigit():
+        s = LEADING_DISTRICT_NUM_RE.sub("", s).strip()
+        if not s or s[0].isdigit() or normalize(s) in GENERIC_DISTRICT_WORDS:
+            return ""
+    return s
+
+
 def gen_aliases(tags: dict, name: str):
-    """Yield (display, normalized) pairs for all searchable name variants of a place."""
+    """Yield (display, normalized) pairs for all searchable name variants of a place.
+
+    Every emitted alias normalizes to start with an ASCII letter (`a`..`z`) so
+    numbered OSM districts (`01 Altstadt-Lehel`, `1. Bezirk`) and numeric
+    `alt_name`/`old_name` tags never pollute the city selector with digits.
+    """
     seen = {}
 
-    def add(disp: str):
+    def add(raw: str):
+        disp = _clean_place_alias(raw)
+        if not disp:
+            return
         nrm = normalize(disp)
-        if not nrm or nrm in seen:
+        if not nrm or not ("a" <= nrm[0] <= "z") or nrm in seen:
             return
         seen[nrm] = disp
 
-    if name:
-        add(name)
+    cleaned_name = _clean_place_alias(name) if name else ""
+    if cleaned_name:
+        add(cleaned_name)
     for src_key in ("name:de", "name:en", "name:nl", "name:fr",
                     "name:lb", "name:it", "alt_name", "old_name"):
         v = tags.get(src_key)
@@ -138,8 +172,8 @@ def gen_aliases(tags: dict, name: str):
             p = part.strip()
             if p:
                 add(p)
-    if name and "-" in name:
-        for seg in name.split("-"):
+    if cleaned_name and "-" in cleaned_name:
+        for seg in cleaned_name.split("-"):
             seg = seg.strip()
             if len(seg) >= 4 and seg not in DIRECTION_STOP:
                 add(seg)
@@ -324,9 +358,11 @@ def encode_geocoder(places_data: list) -> bytes:
             street_start, street_count,
         ))
 
-        aliases = p.get("aliases") or [(p["name"], normalize(p["name"]))]
+        aliases = p.get("aliases")
+        if aliases is None:
+            aliases = [(p["name"], normalize(p["name"]))]
         for disp, norm in aliases:
-            if not norm:
+            if not norm or not ("a" <= norm[0] <= "z"):
                 continue
             norm_off, norm_len = pool.intern(norm)
             disp_off, disp_len = pool.intern(disp)
@@ -521,6 +557,11 @@ def build_from_pbf(pbf_path: Path, out_path: Path, threads: int = 0):
         name = tags.get("name", "")
         if not name or STREET_NAME_SUFFIX_RE.search(name) or re.match(r"^[\d.]+$", name):
             continue
+        tag_dict = {k: v for k, v in tags}
+        aliases = gen_aliases(tag_dict, name)
+        if not aliases:
+            continue
+        display_name = _clean_place_alias(name) or aliases[0][0]
         try:
             geom = shapely.wkb.loads(bytes.fromhex(wkbfab.create_multipolygon(obj)))
         except Exception:
@@ -537,14 +578,13 @@ def build_from_pbf(pbf_path: Path, out_path: Path, threads: int = 0):
         pop_str = tags.get("population", "") or ""
         pop = int(pop_str) if pop_str.isdigit() else 0
         centroid = simple.representative_point()
-        tag_dict = {k: v for k, v in tags}
         places.append({
             "admin_level": int(level),
-            "name": name,
+            "name": display_name,
             "population": pop,
             "centroid_lat": centroid.y,
             "centroid_lon": centroid.x,
-            "aliases": gen_aliases(tag_dict, name),
+            "aliases": aliases,
             "_geom": simple,
         })
 

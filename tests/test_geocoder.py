@@ -111,6 +111,41 @@ class TestGeocoderBinary(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_geocoder_bytes(bytes(blob))
 
+    def test_gen_aliases_strips_district_numbers_and_drops_numeric_aliases(self):
+        # Numbered district keeps its real name and segments, never a leading digit.
+        aliases = gen_aliases(
+            {"alt_name": "01; 80331; Altstadt", "old_name": "1937-1945 Altstadt"},
+            "01 Altstadt-Lehel",
+        )
+        norms = [nrm for _, nrm in aliases]
+        self.assertIn("altstadt-lehel", norms)
+        self.assertIn("altstadt", norms)
+        self.assertIn("lehel", norms)
+        self.assertTrue(all("a" <= n[0] <= "z" for n in norms), norms)
+
+        # Purely generic numbered districts produce no aliases at all.
+        self.assertEqual(gen_aliases({}, "1. Bezirk"), [])
+        self.assertEqual(gen_aliases({}, "12. Stadtbezirk"), [])
+        self.assertEqual(gen_aliases({"alt_name": "20e arrondissement"}, "20e arrondissement"), [])
+
+        # encode_geocoder also refuses to emit non-alphabetic alias keys.
+        blob = encode_geocoder([
+            {
+                "name": "München",
+                "admin_level": 6,
+                "population": 1500000,
+                "centroid_lat": 48.137,
+                "centroid_lon": 11.576,
+                "aliases": [
+                    ("01 München", "01 muenchen"),
+                    ("München", "muenchen"),
+                ],
+                "streets": [],
+            }
+        ])
+        summary = verify_geocoder_bytes(blob)
+        self.assertEqual(summary["aliases"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
