@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Compact an MBTiles SQLite archive for SquashFS packaging.
+"""Compact an MBTiles SQLite archive.
 
 Rewrites the database with:
-  * PRAGMA page_size = 4096 (eliminates Tilemaker's 64 KB page slack, saving 13-17%)
-  * PRAGMA journal_mode = DELETE (mandatory for read-only SquashFS mounting)
-  * Tiles inserted in spatial (zoom_level, tile_column, tile_row) order so
-    neighboring tiles share the same 128 KB SquashFS zstd/lz4 compression block.
+  * PRAGMA page_size = 4096 (eliminates Tilemaker's 64 KB page slack)
+  * PRAGMA journal_mode = DELETE (compact read-only archive)
+  * Tiles inserted in spatial (zoom_level, tile_column, tile_row) order
 """
 
 import argparse

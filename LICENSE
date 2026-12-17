@@ -26,8 +26,6 @@ CC-BY-NC-SA-4.0:
   (`GPL-2.0-only | BSD-3-Clause`)
 - `meta-scootie/recipes-support/swupdate/`, `zchunk/`, `chrony/`: Upstream
   package bbappends and patches (retain upstream package licenses)
-- `meta-scootie/recipes-navigation/valhalla/`, `prime-server/`: Routing engine
-  and server recipes (`MIT`)
 - `meta-scootie/recipes-graphics/maplibre-native-slint/`: MapLibre Native Slint
   integration (`BSD-2-Clause & MIT`)
 - `meta-scootie/recipes-core/s6/`: `skalibs`, `execline`, `s6`, `s6-rc`,

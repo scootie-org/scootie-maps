@@ -1,7 +1,6 @@
 __pycache__/
 *.pyc
 *.osm.pbf
-!admin-overlays/west-europe.osm.pbf
 *.mbtiles
 *.scootiemap
 *.sha256

@@ -24,6 +24,7 @@ Binary format (SMGC v1, little-endian):
 
 import argparse
 import collections
+import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import os
@@ -235,6 +236,15 @@ class StringPool:
         return bytes(self._buf)
 
 
+def _centroid_e5_from_e6(value_e6: int) -> int:
+    """Round a 1e-6 street centroid to 1e-5 exactly like the readers
+    (`rust_round(lat_e6 / 1e6 * 1e5)`), avoiding Python's float ties-to-even
+    mismatch between encoder and decoder."""
+    if value_e6 >= 0:
+        return int(math.floor(value_e6 / 10.0 + 0.5))
+    return int(math.ceil(value_e6 / 10.0 - 0.5))
+
+
 def encode_house_blob(centroid_lat: float, centroid_lon: float, houses: list) -> bytes:
     """Encode a street's house numbers: list of (housenumber, lat, lon)."""
     if not houses:
@@ -248,8 +258,8 @@ def encode_house_blob(centroid_lat: float, centroid_lon: float, houses: list) ->
         dedup[hn_clean] = (lat, lon)
     ordered = sorted(dedup.items(), key=lambda kv: natural_hn_key(kv[0]))
 
-    c_lat_e5 = round(centroid_lat * 1e5)
-    c_lon_e5 = round(centroid_lon * 1e5)
+    c_lat_e5 = _centroid_e5_from_e6(round(centroid_lat * 1e6))
+    c_lon_e5 = _centroid_e5_from_e6(round(centroid_lon * 1e6))
     out = bytearray(encode_varint(len(ordered)))
     for hn, (lat, lon) in ordered:
         hb = hn.encode("utf-8")[:127]

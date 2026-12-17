@@ -13,19 +13,6 @@ on:
         required: true
         type: string
         default: all
-      compression:
-        description: "SquashFS compression codec"
-        required: true
-        type: choice
-        default: zstd
-        options:
-          - zstd
-          - lz4
-      simplify_valhalla:
-        description: "Pre-simplify non-junction road curves (1.5 m DP) before Valhalla build"
-        required: true
-        type: boolean
-        default: true
 
 jobs:
   select_regions:
@@ -149,6 +136,30 @@ jobs:
         if: always()
         run: rm -rf "${{ runner.temp }}/tilemaker-image-${{ github.run_id }}-${{ github.run_attempt }}"
 
+  prepare_mapgen:
+    runs-on: self-hosted
+    steps:
+      - name: Check out scootie-mapgen and its format dependency
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/scootie-mapgen
+          path: .deps/scootie-mapgen
+      - name: Check out scootie
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/scootie
+          path: .deps/scootie
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build scootie-mapgen
+        run: cargo build --release --manifest-path .deps/scootie-mapgen/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scootie-mapgen
+          path: .deps/scootie-mapgen/target/release/scootie-mapgen
+          compression-level: 0
+          if-no-files-found: error
+
   open_release:
     needs: select_regions
     if: github.ref == 'refs/heads/main'
@@ -177,11 +188,12 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build_region:
-    needs: [select_regions, open_release, prepare_tilemaker, prepare_austria, prepare_switzerland]
+    needs: [select_regions, open_release, prepare_tilemaker, prepare_mapgen, prepare_austria, prepare_switzerland]
     if: >-
       always() && needs.select_regions.result == 'success' &&
       (needs.open_release.result == 'success' || needs.open_release.result == 'skipped') &&
       needs.prepare_tilemaker.result == 'success' &&
+      needs.prepare_mapgen.result == 'success' &&
       (needs.prepare_austria.result == 'success' || (needs.prepare_austria.result == 'skipped' && needs.select_regions.outputs.needs_austria == 'false')) &&
       (needs.prepare_switzerland.result == 'success' || (needs.prepare_switzerland.result == 'skipped' && needs.select_regions.outputs.needs_switzerland == 'false'))
     runs-on: self-hosted
@@ -192,11 +204,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure host dependencies (squashfs-tools, osmium-tool, curl)
+      - name: Ensure host dependencies (osmium-tool, curl)
         run: |
           missing=()
-          command -v mksquashfs >/dev/null || missing+=(squashfs-tools)
           command -v osmium >/dev/null || missing+=(osmium-tool)
+          command -v curl >/dev/null || missing+=(curl)
           if [[ ${#missing[@]} -gt 0 ]]; then
             sudo apt-get update && sudo apt-get install -y "${missing[@]}"
           fi
@@ -207,6 +219,15 @@ jobs:
 
       - name: Install Python builder dependencies
         run: pip install -r requirements.txt
+
+      - name: Download scootie-mapgen
+        uses: actions/download-artifact@v4
+        with:
+          name: scootie-mapgen
+          path: ${{ runner.temp }}/mapgen-${{ github.run_id }}-${{ matrix.region.name }}
+
+      - name: Make scootie-mapgen executable
+        run: chmod +x "${{ runner.temp }}/mapgen-${{ github.run_id }}-${{ matrix.region.name }}/scootie-mapgen"
 
       - name: Download clipped Austria PBF
         if: matrix.region.name == 'graz' || matrix.region.name == 'vienna'
@@ -260,26 +281,18 @@ jobs:
 
       - name: Build and verify ${{ matrix.region.name }}.scootiemap
         env:
-          COMP: ${{ inputs.compression || 'zstd' }}
-          SIMPLIFY: ${{ inputs.simplify_valhalla }}
+          SCOOTIE_MAPGEN: ${{ runner.temp }}/mapgen-${{ github.run_id }}-${{ matrix.region.name }}/scootie-mapgen
           RELEASE_TAG: ${{ needs.open_release.outputs.tag }}
         run: |
           set -euo pipefail
           out_dir="${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}"
           mkdir -p "$out_dir"
-          extra=()
-          if [[ "$SIMPLIFY" == "false" ]]; then
-            extra+=(--no-simplify-valhalla)
-          fi
           ver="${RELEASE_TAG:-maps-$(date -u +%Y%m%dT%H%M%SZ)}"
           ./build-map-pack.sh \
             --region "${{ matrix.region.name }}" \
             --pbf "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}/${{ matrix.region.name }}.osm.pbf" \
-            --timezone "${{ matrix.region.timezone }}" \
             --version "$ver" \
-            --comp "$COMP" \
-            --output "$out_dir/${{ matrix.region.name }}.scootiemap" \
-            "${extra[@]}"
+            --output "$out_dir/${{ matrix.region.name }}.scootiemap"
           (cd "$out_dir" && sha256sum "${{ matrix.region.name }}.scootiemap" > "${{ matrix.region.name }}.scootiemap.sha256")
           ls -lh "$out_dir"
 
@@ -312,7 +325,8 @@ jobs:
           rm -rf \
             "${{ runner.temp }}/pbf-${{ github.run_id }}-${{ matrix.region.name }}" \
             "${{ runner.temp }}/out-${{ github.run_id }}-${{ matrix.region.name }}" \
-            "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}"
+            "${{ runner.temp }}/tm-${{ github.run_id }}-${{ matrix.region.name }}" \
+            "${{ runner.temp }}/mapgen-${{ github.run_id }}-${{ matrix.region.name }}"
 
   publish_release:
     needs: [select_regions, open_release, build_region]
