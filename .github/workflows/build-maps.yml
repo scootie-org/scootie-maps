@@ -148,6 +148,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/scootie
+          ref: dev
           path: .deps/scootie
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
