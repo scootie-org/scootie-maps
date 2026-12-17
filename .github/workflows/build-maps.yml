@@ -137,7 +137,7 @@ jobs:
         run: rm -rf "${{ runner.temp }}/tilemaker-image-${{ github.run_id }}-${{ github.run_attempt }}"
 
   prepare_mapgen:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
       - name: Check out scootie-mapgen and its format dependency
         uses: actions/checkout@v4
