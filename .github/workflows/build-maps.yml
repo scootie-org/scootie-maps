@@ -144,6 +144,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/scootie-mapgen
           path: .deps/scootie-mapgen
+          token: ${{ secrets.MAPGEN_TOKEN }}
       - name: Check out scootie
         uses: actions/checkout@v4
         with:
