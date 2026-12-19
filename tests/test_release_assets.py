@@ -19,6 +19,10 @@ class TestReleaseAssets(unittest.TestCase):
         manifest = ra.build_regions_manifest("maps-20261201T000000Z", assets, ["bremen"])
         self.assertEqual(manifest["regions"][0]["file"], "bremen.scootiemap")
         self.assertEqual(manifest["regions"][0]["sha256"], "a" * 64)
+        self.assertEqual(
+            manifest["regions"][0]["url"],
+            "https://github.com/scootie/scootie-maps/releases/download/maps-20261201T000000Z/bremen.scootiemap",
+        )
 
     def test_check_complete_rejects_missing_sha(self):
         digest = "sha256:" + "b" * 64

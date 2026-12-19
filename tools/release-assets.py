@@ -181,12 +181,13 @@ def build_regions_manifest(tag, assets, regions):
     for r in regions:
         a = by_name[f"{r}.scootiemap"]
         digest = (a.get("digest") or "").removeprefix("sha256:")
+        filename = f"{r}.scootiemap"
         entries.append({
             "region": r,
-            "file": f"{r}.scootiemap",
+            "file": filename,
             "size": a["size"],
             "sha256": digest,
-            "url": a.get("browser_download_url", ""),
+            "url": f"https://github.com/{REPO}/releases/download/{tag}/{filename}",
         })
     return {"schema_version": 1, "version": tag, "regions": entries}
 
